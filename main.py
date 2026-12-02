@@ -86,7 +86,7 @@ SECRET_RULES = [
         "Database URI with Credentials",
         "critical",
         re.compile(
-            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s\"']+",
+            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s"']+",
             re.IGNORECASE,
         ),
         "Rotate database credentials and build connection URIs from environment variables.",
@@ -96,7 +96,7 @@ SECRET_RULES = [
         "Credential / Secret Assignment",
         "high",
         re.compile(
-            r"\b(?:api[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|db[_-]?password|password|passwd|private[_-]?key)\b\s*[:=]\s*[\"']?([A-Za-z0-9_\-./+=@!#$%^&*]{8,200})[\"']?",
+            r"\b(?:api[_-]?key|secret[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token|db[_-]?password|password|passwd|private[_-]?key)\b\s*[:=]\s*["']?([A-Za-z0-9_\-./+=@!#$%^&*]{8,200})["']?",
             re.IGNORECASE,
         ),
         "Move secrets out of plain text files or payloads into a secret vault and rotate exposed values.",
