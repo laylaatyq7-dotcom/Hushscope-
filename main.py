@@ -86,7 +86,7 @@ SECRET_RULES = [
         "Database URI with Credentials",
         "critical",
         re.compile(
-            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s"']+",
+            r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s\"']+",
             re.IGNORECASE,
         ),
         "Rotate database credentials and build connection URIs from environment variables.",
