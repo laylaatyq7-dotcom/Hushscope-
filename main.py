@@ -8,14 +8,14 @@ from pydantic import BaseModel, Field
 MAX_CONTENT_CHARS = 200_000
 
 app = FastAPI(
-app.api_route("/", methods=["GET", "HEAD"])
-def root():
-    return {"status": "ok"}
- 
     title="Hushscope Zero-Retention Leak Scanner API",
     version="1.0.0",
-    description="Stateless in-memory scanner for exposed secrets, credentials, private keys, and PII.",
+    description="Stateless in-memory scanner for exposed secrets, credentials, private keys, ...",
 )
+
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {"status": "ok"}
 
 app.add_middleware(
     CORSMiddleware,
