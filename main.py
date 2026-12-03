@@ -11,6 +11,7 @@ app = FastAPI(
  @app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"status": "ok"}
+ 
     title="Hushscope Zero-Retention Leak Scanner API",
     version="1.0.0",
     description="Stateless in-memory scanner for exposed secrets, credentials, private keys, and PII.",
