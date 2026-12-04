@@ -1,21 +1,31 @@
+import os
 import re
-from typing import List, Literal
+import time
+from collections import defaultdict, deque
+from typing import Deque, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 MAX_CONTENT_CHARS = 200_000
+RATE_LIMIT_WINDOW_SEC = 60
+RATE_LIMIT_MAX_REQUESTS = int(os.getenv("HUSHSCOPE_RATE_LIMIT_PER_MIN", "30"))
+
+# Optional comma-separated API keys from environment variables (e.g. "key1:team,key2:pro")
+# If empty, public/free requests still work with standard rate limiting; invalid explicit keys can be rejected if enforced.
+_RAW_KEYS = [k.strip() for k in os.getenv("HUSHSCOPE_API_KEYS", "").split(",") if k.strip()]
+VALID_API_KEYS = set(_RAW_KEYS)
 
 app = FastAPI(
     title="Hushscope Zero-Retention Leak Scanner API",
-    version="1.0.0",
-    description="Stateless in-memory scanner for exposed secrets, credentials, private keys, ...",
+    version="2.1.0",
+    description="Stateless in-memory scanner for exposed secrets, credentials, private keys, JWTs, tokens, and PII.",
 )
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
-    return {"status": "ok"}
+    return {"status": "ok", "service": "hushscope-api", "version": "2.1.0"}
 
 app.add_middleware(
     CORSMiddleware,
@@ -24,6 +34,9 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
+
+# In-memory sliding-window rate limiter (no raw payload data stored)
+_RATE_BUCKETS: Dict[str, Deque[float]] = defaultdict(deque)
 
 
 class ScanRequest(BaseModel):
@@ -49,6 +62,7 @@ class ScanSummary(BaseModel):
     processed_chars: int
     retention_policy: str
     engine: str
+    auth_mode: str
 
 
 class ScanResponse(BaseModel):
@@ -91,12 +105,25 @@ SECRET_RULES = [
         "critical",
         re.compile(
             r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s\"']+"
-        
         ),
         "Rotate database credentials and build connection URIs from environment variables.",
     ),
     (
         "SEC-006",
+        "JWT Bearer / Session Token",
+        "high",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+        "Avoid logging or committing signed JWTs; use short-lived tokens and redact auth headers in logs.",
+    ),
+    (
+        "SEC-007",
+        "SaaS / Bot Token Pattern",
+        "critical",
+        re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,120}|sk-[A-Za-z0-9_-]{20,160})\b"),
+        "Revoke exposed API/bot tokens immediately and store them in secret management vaults.",
+    ),
+    (
+        "SEC-008",
         "Credential / Secret Assignment",
         "high",
         re.compile(
@@ -110,6 +137,19 @@ SECRET_RULES = [
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 CARD_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 IBAN_RE = re.compile(r"\b[A-Z]{2}[0-9]{2}[A-Z0-9 ]{11,36}\b", re.IGNORECASE)
+
+
+def _enforce_rate_limit(bucket_key: str) -> None:
+    now = time.monotonic()
+    q = _RATE_BUCKETS[bucket_key]
+    while q and (now - q[0]) > RATE_LIMIT_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= RATE_LIMIT_MAX_REQUESTS:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Rate limit exceeded ({RATE_LIMIT_MAX_REQUESTS} requests per {RATE_LIMIT_WINDOW_SEC}s).",
+        )
+    q.append(now)
 
 
 def _luhn_valid(raw_digits: str) -> bool:
@@ -151,7 +191,7 @@ def _mask_token(token: str, redact: bool) -> str:
     return f"{trimmed[:4]}...{trimmed[-3:]}"
 
 
-def inspect_content(content: str, include_pii: bool, redact_preview: bool) -> ScanResponse:
+def inspect_content(content: str, include_pii: bool, redact_preview: bool, auth_mode: str) -> ScanResponse:
     findings: List[FindingItem] = []
     lines = content.splitlines() or [content]
 
@@ -252,7 +292,8 @@ def inspect_content(content: str, include_pii: bool, redact_preview: bool) -> Sc
             counts=counts,
             processed_chars=len(content),
             retention_policy="zero-retention-in-memory",
-            engine="fastapi-in-memory",
+            engine="fastapi-in-memory-v2",
+            auth_mode=auth_mode,
         ),
         findings=findings,
     )
@@ -263,12 +304,29 @@ def health_check() -> dict:
     return {
         "status": "ok",
         "service": "hushscope-api",
+        "version": "2.1.0",
         "retention": "zero-retention-in-memory",
+        "rate_limit_per_min": RATE_LIMIT_MAX_REQUESTS,
     }
 
 
 @app.post("/scan", response_model=ScanResponse)
-def scan_payload(payload: ScanRequest) -> ScanResponse:
+def scan_payload(
+    payload: ScanRequest,
+    request: Request,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> ScanResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    auth_mode = "public-starter"
+
+    if x_api_key:
+        if VALID_API_KEYS and x_api_key.strip() not in VALID_API_KEYS:
+            raise HTTPException(status_code=401, detail="Invalid or revoked X-API-Key.")
+        auth_mode = "api-key"
+
+    bucket_id = f"key:{x_api_key.strip()}" if x_api_key else f"ip:{client_ip}"
+    _enforce_rate_limit(bucket_id)
+
     if not payload.content or not payload.content.strip():
         raise HTTPException(status_code=400, detail="Content must not be empty.")
     if len(payload.content) > MAX_CONTENT_CHARS:
@@ -276,8 +334,10 @@ def scan_payload(payload: ScanRequest) -> ScanResponse:
             status_code=413,
             detail=f"Content exceeds maximum allowed length of {MAX_CONTENT_CHARS} characters.",
         )
+
     return inspect_content(
         content=payload.content,
         include_pii=payload.include_pii,
         redact_preview=payload.redact_preview,
+        auth_mode=auth_mode,
     )
