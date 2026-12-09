@@ -2,8 +2,9 @@ import os
 import re
 import time
 from collections import defaultdict, deque
-from typing import Deque, Dict, List, Literal, Optional
+from typing import Any, Deque, Dict, List, Literal, Optional
 
+import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -17,15 +18,26 @@ RATE_LIMIT_MAX_REQUESTS = int(os.getenv("HUSHSCOPE_RATE_LIMIT_PER_MIN", "30"))
 _RAW_KEYS = [k.strip() for k in os.getenv("HUSHSCOPE_API_KEYS", "").split(",") if k.strip()]
 VALID_API_KEYS = set(_RAW_KEYS)
 
+# PayPal environment configuration (loaded from Render Environment Variables)
+PAYPAL_CLIENT_ID = os.getenv("PAYPAL_CLIENT_ID", "").strip()
+PAYPAL_CLIENT_SECRET = os.getenv("PAYPAL_CLIENT_SECRET", "").strip()
+PAYPAL_ENV = os.getenv("PAYPAL_ENV", "live").strip().lower()
+PAYPAL_API_BASE = (
+    os.getenv("PAYPAL_API_BASE", "").strip().rstrip("/")
+    or ("https://api-m.sandbox.paypal.com" if PAYPAL_ENV == "sandbox" else "https://api-m.paypal.com")
+)
+
 app = FastAPI(
     title="Hushscope Zero-Retention Leak Scanner API",
     version="2.1.0",
     description="Stateless in-memory scanner for exposed secrets, credentials, private keys, JWTs, tokens, and PII.",
 )
 
+
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"status": "ok", "service": "hushscope-api", "version": "2.1.0"}
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -68,6 +80,22 @@ class ScanSummary(BaseModel):
 class ScanResponse(BaseModel):
     summary: ScanSummary
     findings: List[FindingItem]
+
+
+class VerifyOrderRequest(BaseModel):
+    order_id: str = Field(..., min_length=5, max_length=100, description="PayPal order ID to verify")
+    expected_amount: Optional[str] = Field(default=None, description="Optional expected order value, e.g. '29.00'")
+    expected_currency: Optional[str] = Field(default=None, description="Optional expected currency code, e.g. 'USD'")
+
+
+class VerifyOrderResponse(BaseModel):
+    verified: bool
+    order_id: str
+    status: str
+    amount: Optional[str] = None
+    currency: Optional[str] = None
+    payer_email_masked: Optional[str] = None
+    retention_policy: str = "zero-retention-in-memory"
 
 
 SECRET_RULES = [
@@ -189,6 +217,41 @@ def _mask_token(token: str, redact: bool) -> str:
     if len(trimmed) <= 8:
         return "***REDACTED***"
     return f"{trimmed[:4]}...{trimmed[-3:]}"
+
+
+def _mask_email(email_val: Optional[str]) -> Optional[str]:
+    if not email_val or "@" not in email_val:
+        return None
+    local, domain = email_val.split("@", 1)
+    return f"{local[:2]}***@{domain}"
+
+
+async def _get_paypal_access_token(client: httpx.AsyncClient) -> str:
+    if not PAYPAL_CLIENT_ID or not PAYPAL_CLIENT_SECRET:
+        raise HTTPException(
+            status_code=503,
+            detail="PayPal credentials are not configured on the server.",
+        )
+
+    resp = await client.post(
+        f"{PAYPAL_API_BASE}/v1/oauth2/token",
+        auth=(PAYPAL_CLIENT_ID, PAYPAL_CLIENT_SECRET),
+        data={"grant_type": "client_credentials"},
+        headers={"Accept": "application/json"},
+    )
+    if resp.status_code != 200:
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to authenticate with PayPal.",
+        )
+
+    token = resp.json().get("access_token")
+    if not token:
+        raise HTTPException(
+            status_code=502,
+            detail="PayPal did not return an access token.",
+        )
+    return token
 
 
 def inspect_content(content: str, include_pii: bool, redact_preview: bool, auth_mode: str) -> ScanResponse:
@@ -340,4 +403,63 @@ def scan_payload(
         include_pii=payload.include_pii,
         redact_preview=payload.redact_preview,
         auth_mode=auth_mode,
+    )
+
+
+@app.post("/billing/verify-order", response_model=VerifyOrderResponse)
+async def verify_paypal_order(payload: VerifyOrderRequest, request: Request) -> VerifyOrderResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    _enforce_rate_limit(f"billing:{client_ip}")
+
+    order_id = payload.order_id.strip()
+    if not re.match(r"^[A-Za-z0-9_-]{5,100}$", order_id):
+        raise HTTPException(status_code=400, detail="Invalid order_id format.")
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        access_token = await _get_paypal_access_token(client)
+        order_resp = await client.get(
+            f"{PAYPAL_API_BASE}/v2/checkout/orders/{order_id}",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+        )
+
+    if order_resp.status_code == 404:
+        raise HTTPException(status_code=404, detail="PayPal order not found.")
+    if order_resp.status_code != 200:
+        raise HTTPException(status_code=502, detail="Failed to verify order with PayPal.")
+
+    order_data: Dict[str, Any] = order_resp.json()
+    status = str(order_data.get("status", "UNKNOWN"))
+
+    purchase_units = order_data.get("purchase_units") or []
+    first_unit = purchase_units[0] if purchase_units and isinstance(purchase_units[0], dict) else {}
+    amount_obj = first_unit.get("amount") if isinstance(first_unit.get("amount"), dict) else {}
+    amount_val = str(amount_obj["value"]) if amount_obj.get("value") is not None else None
+    currency_val = str(amount_obj["currency_code"]) if amount_obj.get("currency_code") is not None else None
+
+    payer_obj = order_data.get("payer") if isinstance(order_data.get("payer"), dict) else {}
+    payer_email = payer_obj.get("email_address") if isinstance(payer_obj.get("email_address"), str) else None
+
+    is_paid_status = status in {"COMPLETED", "APPROVED"}
+    amount_matches = (
+        payload.expected_amount is None
+        or (amount_val is not None and float(amount_val) == float(payload.expected_amount))
+    )
+    currency_matches = (
+        payload.expected_currency is None
+        or (currency_val is not None and currency_val.upper() == payload.expected_currency.strip().upper())
+    )
+
+    verified = bool(is_paid_status and amount_matches and currency_matches)
+
+    return VerifyOrderResponse(
+        verified=verified,
+        order_id=order_id,
+        status=status,
+        amount=amount_val,
+        currency=currency_val,
+        payer_email_masked=_mask_email(payer_email),
+        retention_policy="zero-retention-in-memory",
     )
