@@ -1,9 +1,0 @@
-repos:
-  - repo: local
-    hooks:
-      - id: hushscope-staged-scan
-        name: Hushscope Zero-Retention Staged Diff Scan
-        entry: bash .githooks/pre-commit
-        language: system
-        pass_filenames: false
-        always_run: true
