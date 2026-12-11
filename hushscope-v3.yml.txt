@@ -1,0 +1,45 @@
+name: Hushscope Secret & PII Check
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+jobs:
+  hushscope-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Scan changed diff with Hushscope API
+        env:
+          HUSHSCOPE_API_URL: https://hushscope-bm1f.onrender.com/scan
+        run: |
+          set -euo pipefail
+          if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            DIFF_CONTENT=$(git diff HEAD~1 HEAD --unified=0 -- . ':!.git' || true)
+          else
+            DIFF_CONTENT=$(git show --format="" --unified=0 HEAD -- . ':!.git' || true)
+          fi
+
+          if [ -z "$DIFF_CONTENT" ]; then
+            echo "No diff changes to scan."
+            exit 0
+          fi
+
+          PAYLOAD=$(python3 -c 'import json, sys; print(json.dumps({"content": sys.stdin.read()[:200000], "include_pii": True, "redact_preview": True}))' <<< "$DIFF_CONTENT")
+          RESPONSE=$(curl -fsS --max-time 45 -X POST "$HUSHSCOPE_API_URL" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          CRITICAL_COUNT=$(python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); print((d.get("summary") or {}).get("counts", {}).get("critical", 0))' <<< "$RESPONSE")
+          HIGH_COUNT=$(python3 -c 'import json, sys; d = json.loads(sys.stdin.read()); print((d.get("summary") or {}).get("counts", {}).get("high", 0))' <<< "$RESPONSE")
+          echo "Hushscope findings -> Critical: $CRITICAL_COUNT, High: $HIGH_COUNT"
+
+          if [ "${CRITICAL_COUNT:-0}" -gt 0 ]; then
+            echo "::error::Hushscope blocked build: $CRITICAL_COUNT critical secret/PII finding(s) detected."
+            exit 1
+          fi
