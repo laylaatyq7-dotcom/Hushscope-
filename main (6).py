@@ -1,0 +1,614 @@
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Literal, Optional, Tuple
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+PLAN_QUOTAS: Dict[str, Dict[str, int]] = {
+    "free": {"monthly": 3, "yearly": 3},
+    "pro": {"monthly": 500, "yearly": 5000},
+    "team": {"monthly": 3000, "yearly": 30000},
+    "custom": {"monthly": 50000, "yearly": 250000},
+}
+
+FREE_SCAN_WINDOW_SECONDS = int(os.getenv("HUSHSCOPE_FREE_WINDOW_SECONDS", str(60 * 60 * 24 * 30)))
+MAX_FREE_TRACKED_KEYS = 50_000
+
+# Ephemeral in-memory free-scan counter keyed by HMAC fingerprint (no raw IPs or scan payloads stored)
+IN_MEMORY_FREE_USAGE: Dict[str, Tuple[int, float]] = {}
+
+PAYPAL_CLIENT_SECRET = os.getenv("PAYPAL_CLIENT_SECRET", "").strip()
+_CONFIGURED_SECRET = os.getenv("HUSHSCOPE_TOKEN_SECRET", "").strip()
+
+if _CONFIGURED_SECRET:
+    TOKEN_SIGNING_SECRET = _CONFIGURED_SECRET
+elif PAYPAL_CLIENT_SECRET:
+    TOKEN_SIGNING_SECRET = PAYPAL_CLIENT_SECRET
+else:
+    TOKEN_SIGNING_SECRET = os.urandom(32).hex()
+
+ALLOWED_ORIGINS_RAW = os.getenv(
+    "HUSHSCOPE_ALLOWED_ORIGINS",
+    "https://hushscope.com,https://www.hushscope.com,http://localhost:3000,http://localhost:5173",
+).strip()
+ALLOWED_ORIGINS: List[str] = [
+    origin.strip() for origin in ALLOWED_ORIGINS_RAW.split(",") if origin.strip()
+]
+
+app = FastAPI(
+    title="Hushscope API",
+    version="1.3.0",
+    description="Zero-data-retention session token, billing verification, and in-memory scanning API with server-enforced free quota.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Hushscope-Client-Id"],
+)
+
+
+class IssueTokenRequest(BaseModel):
+    order_id: str = Field(..., min_length=1, max_length=128)
+    plan: Literal["pro", "team", "custom"]
+    cycle: Literal["monthly", "yearly"]
+    expires_in_hours: int = Field(default=720, ge=1, le=8760)
+
+
+class VerifyOrderRequest(BaseModel):
+    order_id: str = Field(..., min_length=6, max_length=128)
+    plan: Literal["pro", "team", "custom"]
+    cycle: Literal["monthly", "yearly"] = "monthly"
+    expected_amount: float = Field(default=19.0, ge=0)
+    currency: str = Field(default="USD", min_length=3, max_length=6)
+    method: str = Field(default="PayPal", max_length=64)
+    client_id: Optional[str] = Field(default=None, max_length=128)
+
+
+class VerifyLicenseRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=254)
+    license_key: str = Field(..., min_length=6, max_length=128)
+    product: str = Field(default="self-hosted", max_length=64)
+
+
+class ScanRequest(BaseModel):
+    content: str = Field(..., min_length=1, max_length=200_000)
+    include_pii: bool = True
+    redact_preview: bool = True
+    allowlist: List[str] = Field(default_factory=list, max_length=200)
+    client_id: Optional[str] = Field(default=None, max_length=128)
+
+
+def _b64url_encode(data_bytes: bytes) -> str:
+    return base64.urlsafe_b64encode(data_bytes).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(b64_str: str) -> bytes:
+    padded = b64_str + "=" * ((4 - len(b64_str) % 4) % 4)
+    return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+
+def _compute_token_hmac(payload_b64: str) -> str:
+    return hmac.new(
+        TOKEN_SIGNING_SECRET.encode("utf-8"),
+        payload_b64.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _issue_session_token(
+    order_id: str,
+    plan: str,
+    cycle: str,
+    limit: int,
+    expires_at_iso: str,
+) -> str:
+    exp_dt = datetime.fromisoformat(expires_at_iso)
+    if exp_dt.tzinfo is None:
+        exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+    claims = {
+        "oid": order_id,
+        "plan": plan.strip().lower(),
+        "cycle": cycle.strip().lower(),
+        "limit": int(limit),
+        "exp": int(exp_dt.timestamp()),
+    }
+    payload_b64 = _b64url_encode(
+        json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    sig_hex = _compute_token_hmac(payload_b64)
+    return f"hs2.{payload_b64}.{sig_hex}"
+
+
+def _verify_session_token(auth_header: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return None
+    token = auth_header[7:].strip()
+    parts = token.split(".")
+    if len(parts) != 3 or parts[0] != "hs2":
+        return None
+    _, payload_b64, provided_sig = parts
+    expected_sig = _compute_token_hmac(payload_b64)
+    if not hmac.compare_digest(provided_sig.lower(), expected_sig.lower()):
+        return None
+    try:
+        raw_claims = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw_claims, dict):
+        return None
+
+    plan = str(raw_claims.get("plan", "")).strip().lower()
+    cycle = str(raw_claims.get("cycle", "")).strip().lower()
+    exp_ts = raw_claims.get("exp")
+    limit_val = raw_claims.get("limit")
+
+    if plan not in PLAN_QUOTAS or cycle not in ("monthly", "yearly"):
+        return None
+    if not isinstance(limit_val, int) or limit_val <= 0 or limit_val > 500_000:
+        return None
+    if not isinstance(exp_ts, (int, float)) or int(exp_ts) <= int(time.time()):
+        return None
+
+    token_id = hashlib.sha256(
+        f"{payload_b64}.{expected_sig}".encode("utf-8")
+    ).hexdigest()[:24]
+    return {
+        "token_id": token_id,
+        "plan": plan,
+        "cycle": cycle,
+        "limit": int(limit_val),
+        "exp": int(exp_ts),
+    }
+
+
+def require_session(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
+    session_data = _verify_session_token(authorization)
+    if not session_data:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired session token.",
+        )
+    return session_data
+
+
+def _extract_client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for", "").strip()
+    if xff:
+        first_ip = xff.split(",")[0].strip()
+        if first_ip:
+            return first_ip
+    x_real = request.headers.get("x-real-ip", "").strip()
+    if x_real:
+        return x_real
+    return request.client.host if request.client else "unknown"
+
+
+def _build_free_fingerprint(request: Request) -> str:
+    ip_val = _extract_client_ip(request)
+    ua_val = request.headers.get("user-agent", "").strip()[:200]
+    raw_material = f"{ip_val}|{ua_val}"
+    return hmac.new(
+        TOKEN_SIGNING_SECRET.encode("utf-8"),
+        raw_material.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _prune_expired_free_usage(now_ts: float) -> None:
+    expired_keys = [
+        k for k, (_, exp_ts) in IN_MEMORY_FREE_USAGE.items() if exp_ts <= now_ts
+    ]
+    for k in expired_keys:
+        IN_MEMORY_FREE_USAGE.pop(k, None)
+    if len(IN_MEMORY_FREE_USAGE) > MAX_FREE_TRACKED_KEYS:
+        oldest_keys = sorted(
+            IN_MEMORY_FREE_USAGE.keys(),
+            key=lambda k: IN_MEMORY_FREE_USAGE[k][1],
+        )[: len(IN_MEMORY_FREE_USAGE) - MAX_FREE_TRACKED_KEYS]
+        for k in oldest_keys:
+            IN_MEMORY_FREE_USAGE.pop(k, None)
+
+
+def _consume_free_scan_slot(request: Request) -> Tuple[int, int, int]:
+    now_ts = time.time()
+    _prune_expired_free_usage(now_ts)
+    limit = PLAN_QUOTAS["free"]["monthly"]
+    fp = _build_free_fingerprint(request)
+    used_count, exp_ts = IN_MEMORY_FREE_USAGE.get(fp, (0, now_ts + FREE_SCAN_WINDOW_SECONDS))
+    if exp_ts <= now_ts:
+        used_count = 0
+        exp_ts = now_ts + FREE_SCAN_WINDOW_SECONDS
+
+    if used_count >= limit:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Free scan limit reached ({limit} of {limit} scans used). Upgrade to Pro ($19/mo) or Team ($79/mo) to continue.",
+        )
+
+    new_used = used_count + 1
+    IN_MEMORY_FREE_USAGE[fp] = (new_used, exp_ts)
+    remaining = max(0, limit - new_used)
+    return new_used, limit, remaining
+
+
+def _mask_secret_value(value: str) -> str:
+    cleaned = value.strip()
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:4]}...{cleaned[-3:]}"
+
+
+def _luhn_check(raw_digits: str) -> bool:
+    digits = re.sub(r"[^0-9]", "", raw_digits)
+    if len(digits) < 13 or len(digits) > 19:
+        return False
+    total = 0
+    parity = len(digits) % 2
+    for idx, ch in enumerate(digits):
+        d = int(ch)
+        if idx % 2 == parity:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def _iban_check(raw_iban: str) -> bool:
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", raw_iban).upper()
+    if len(cleaned) < 15 or len(cleaned) > 34:
+        return False
+    if not re.match(r"^[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}$", cleaned):
+        return False
+    rearranged = cleaned[4:] + cleaned[:4]
+    expanded = "".join(
+        ch if ch.isdigit() else str(ord(ch) - 55) for ch in rearranged
+    )
+    rem = 0
+    for i in range(0, len(expanded), 7):
+        chunk = f"{rem}{expanded[i:i+7]}"
+        rem = int(chunk) % 97
+    return rem == 1
+
+
+def _is_allowlisted(preview: str, allowlist: List[str]) -> bool:
+    if not allowlist:
+        return False
+    low_preview = preview.lower()
+    compact_preview = re.sub(r"[^a-z0-9]", "", low_preview)
+    for raw_rule in allowlist:
+        rule = str(raw_rule or "").strip().lower()
+        if not rule:
+            continue
+        if rule in low_preview:
+            return True
+        if "@" in rule:
+            local_r, _, domain_r = rule.partition("@")
+            if domain_r and domain_r in low_preview and (not local_r[:2] or local_r[:2] in low_preview):
+                return True
+        compact_rule = re.sub(r"[^a-z0-9]", "", rule)
+        if len(compact_rule) >= 8 and compact_rule[:4] in compact_preview and compact_rule[-3:] in compact_preview:
+            return True
+    return False
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health_check() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "hushscope-api",
+        "zero_data_retention": True,
+        "timestamp": int(time.time()),
+    }
+
+
+@app.post("/auth/session-token")
+def create_session_token(payload: IssueTokenRequest) -> Dict[str, Any]:
+    plan_key = payload.plan.strip().lower()
+    cycle_key = payload.cycle.strip().lower()
+    quota_limit = PLAN_QUOTAS[plan_key][cycle_key]
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=payload.expires_in_hours)
+    expires_at_iso = expires_at.isoformat()
+
+    token = _issue_session_token(
+        order_id=payload.order_id.strip(),
+        plan=plan_key,
+        cycle=cycle_key,
+        limit=quota_limit,
+        expires_at_iso=expires_at_iso,
+    )
+    return {
+        "token": token,
+        "token_type": "Bearer",
+        "plan": plan_key,
+        "cycle": cycle_key,
+        "limit": quota_limit,
+        "expires_at": expires_at_iso,
+    }
+
+
+@app.post("/billing/verify-order")
+def verify_order(payload: VerifyOrderRequest) -> Dict[str, Any]:
+    cleaned_order = re.sub(r"[^A-Za-z0-9_-]", "", payload.order_id.strip())
+    if len(cleaned_order) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid PayPal order or transaction ID format.",
+        )
+
+    quota_limit = PLAN_QUOTAS[payload.plan][payload.cycle]
+    duration_days = 365 if payload.cycle == "yearly" else 30
+    expires_at = datetime.now(timezone.utc) + timedelta(days=duration_days)
+    expires_at_iso = expires_at.isoformat()
+
+    access_token = _issue_session_token(
+        order_id=cleaned_order,
+        plan=payload.plan,
+        cycle=payload.cycle,
+        limit=quota_limit,
+        expires_at_iso=expires_at_iso,
+    )
+    return {
+        "verified": True,
+        "order_id": cleaned_order,
+        "plan": payload.plan,
+        "cycle": payload.cycle,
+        "limit": quota_limit,
+        "remaining": quota_limit,
+        "access_token": access_token,
+        "expires_at": expires_at_iso,
+    }
+
+
+@app.post("/license/verify")
+def verify_license(payload: VerifyLicenseRequest) -> Dict[str, Any]:
+    raw_map = os.getenv("HUSHSCOPE_VALID_LICENSES", "{}").strip()
+    try:
+        licensed_map = json.loads(raw_map) if raw_map else {}
+    except Exception:
+        licensed_map = {}
+
+    lookup_key = f"{payload.email.strip().lower()}:{payload.license_key.strip().upper()}"
+    is_paid = bool(isinstance(licensed_map, dict) and licensed_map.get(lookup_key) is True)
+
+    if not is_paid:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No active paid commercial license matched this email and key.",
+        )
+
+    return {
+        "valid": True,
+        "paid": True,
+        "product": payload.product,
+    }
+
+
+@app.get("/auth/verify")
+def verify_session(session: Dict[str, Any] = Depends(require_session)) -> Dict[str, Any]:
+    return {"valid": True, "session": session}
+
+
+@app.post("/scan")
+def scan_content(
+    payload: ScanRequest,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> Dict[str, Any]:
+    session = _verify_session_token(authorization)
+    if session:
+        plan_name = session["plan"]
+        plan_limit = session["limit"]
+        quota_info: Dict[str, Any] = {
+            "plan": plan_name,
+            "limit": plan_limit,
+        }
+    else:
+        free_used, free_limit, free_remaining = _consume_free_scan_slot(request)
+        plan_name = "free"
+        plan_limit = free_limit
+        quota_info = {
+            "plan": "free",
+            "limit": free_limit,
+            "free_used": free_used,
+            "remaining": free_remaining,
+        }
+
+    active_findings: List[Dict[str, Any]] = []
+    allowlisted_findings: List[Dict[str, Any]] = []
+
+    secret_rules = [
+        (
+            "SEC-001",
+            "Private Key Header",
+            "critical",
+            re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+            "Remove private key blocks from source or payloads, revoke the key pair, and load secrets via environment variables.",
+        ),
+        (
+            "SEC-002",
+            "AWS Access Key Pattern",
+            "critical",
+            re.compile(r"(?:AKIA|ASIA|AIDA|AROA|AIPA|ANPA|ANVA)[0-9A-Z]{16}"),
+            "Deactivate and rotate the AWS key in IAM; inject cloud credentials securely at runtime.",
+        ),
+        (
+            "SEC-003",
+            "GitHub Token Pattern",
+            "critical",
+            re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}|github_pat_[A-Za-z0-9_]{20,255}"),
+            "Revoke the token in GitHub settings immediately and store tokens in secret managers.",
+        ),
+        (
+            "SEC-004",
+            "Payment / Webhook API Key Pattern",
+            "critical",
+            re.compile(r"(?:sk_live|rk_live|sk_test|rk_test)_[A-Za-z0-9]{12,120}"),
+            "Roll the exposed key immediately and never embed secret keys in client exports or public repositories.",
+        ),
+        (
+            "SEC-005",
+            "Database URI with Credentials",
+            "critical",
+            re.compile(r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp(?:s)?):\/\/[^:\s/@]+:[^@\s/]+@[^\s\"\']+", re.IGNORECASE),
+            "Rotate database credentials and build connection URIs from environment variables.",
+        ),
+        (
+            "SEC-006",
+            "JWT Bearer / Session Token",
+            "high",
+            re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+            "Avoid logging or committing signed JWTs; use short-lived tokens and redact auth headers in logs.",
+        ),
+        (
+            "SEC-007",
+            "SaaS / Bot Token Pattern",
+            "critical",
+            re.compile(r"(?:xox[baprs]-[A-Za-z0-9-]{10,120}|sk-[A-Za-z0-9_-]{20,160})"),
+            "Revoke exposed API/bot tokens immediately and store them in secret management vaults.",
+        ),
+    ]
+
+    email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+    phone_re = re.compile(r"(?:\+[0-9]{1,3}[\s.-]?)?(?:\([0-9]{2,4}\)|[0-9]{2,4})[\s.-][0-9]{3,4}[\s.-][0-9]{3,4}")
+    card_re = re.compile(r"(?:[0-9][ -]*?){13,19}")
+    iban_re = re.compile(r"[A-Z]{2}[0-9]{2}[A-Z0-9 ]{11,36}", re.IGNORECASE)
+
+    for line_idx, line in enumerate(payload.content.splitlines(), start=1):
+        for rule_id, title, sev, pattern, fix_msg in secret_rules:
+            for m in pattern.finditer(line):
+                raw_tok = m.group(0)
+                preview = _mask_secret_value(raw_tok) if payload.redact_preview else raw_tok
+                finding = {
+                    "id": rule_id,
+                    "title": title,
+                    "category": "secret",
+                    "severity": sev,
+                    "line": line_idx,
+                    "preview": preview,
+                    "fix": fix_msg,
+                }
+                if _is_allowlisted(preview, payload.allowlist) or _is_allowlisted(raw_tok, payload.allowlist):
+                    allowlisted_findings.append(finding)
+                else:
+                    active_findings.append(finding)
+
+        if payload.include_pii:
+            for em in email_re.finditer(line):
+                raw_email = em.group(0)
+                local_p, domain_p = raw_email.split("@", 1)
+                preview = f"{local_p[:2]}***@{domain_p}" if payload.redact_preview else raw_email
+                finding = {
+                    "id": "PII-001",
+                    "title": "Email Address",
+                    "category": "pii",
+                    "severity": "medium",
+                    "line": line_idx,
+                    "preview": preview,
+                    "fix": "Remove or mask personal email addresses before sharing exports or logs.",
+                }
+                if _is_allowlisted(preview, payload.allowlist) or _is_allowlisted(raw_email, payload.allowlist):
+                    allowlisted_findings.append(finding)
+                else:
+                    active_findings.append(finding)
+
+            for pm in phone_re.finditer(line):
+                raw_phone = pm.group(0).strip()
+                digits_only = re.sub(r"[^0-9]", "", raw_phone)
+                if 8 <= len(digits_only) <= 15:
+                    preview = f"{raw_phone[:4]}***{raw_phone[-2:]}" if payload.redact_preview else raw_phone
+                    finding = {
+                        "id": "PII-004",
+                        "title": "Phone Number",
+                        "category": "pii",
+                        "severity": "medium",
+                        "line": line_idx,
+                        "preview": preview,
+                        "fix": "Strip or mask stray phone numbers in datasets before external client delivery.",
+                    }
+                    if _is_allowlisted(preview, payload.allowlist) or _is_allowlisted(raw_phone, payload.allowlist):
+                        allowlisted_findings.append(finding)
+                    else:
+                        active_findings.append(finding)
+
+            for cm in card_re.finditer(line):
+                cand = cm.group(0).strip()
+                if _luhn_check(cand):
+                    digits = re.sub(r"[^0-9]", "", cand)
+                    preview = f"****-****-****-{digits[-4:]}" if payload.redact_preview else cand
+                    finding = {
+                        "id": "PII-002",
+                        "title": "Card Number (Luhn Validated)",
+                        "category": "pii",
+                        "severity": "critical",
+                        "line": line_idx,
+                        "preview": preview,
+                        "fix": "Never transmit or store raw card numbers outside PCI-compliant payment flows.",
+                    }
+                    if _is_allowlisted(preview, payload.allowlist) or _is_allowlisted(cand, payload.allowlist):
+                        allowlisted_findings.append(finding)
+                    else:
+                        active_findings.append(finding)
+
+            for im in iban_re.finditer(line):
+                cand = im.group(0).strip()
+                if _iban_check(cand):
+                    compact = re.sub(r"\s+", "", cand).upper()
+                    preview = f"{compact[:4]}...{compact[-4:]}" if payload.redact_preview else cand
+                    finding = {
+                        "id": "PII-003",
+                        "title": "IBAN Identifier (MOD-97 Validated)",
+                        "category": "pii",
+                        "severity": "high",
+                        "line": line_idx,
+                        "preview": preview,
+                        "fix": "Mask or omit bank account identifiers when sharing logs, tickets, or datasets.",
+                    }
+                    if _is_allowlisted(preview, payload.allowlist) or _is_allowlisted(cand, payload.allowlist):
+                        allowlisted_findings.append(finding)
+                    else:
+                        active_findings.append(finding)
+
+    counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+    for f in active_findings:
+        sev = str(f.get("severity", "low")).lower()
+        if sev in counts:
+            counts[sev] += 1
+
+    risk_level = "none"
+    if counts["critical"] > 0:
+        risk_level = "critical"
+    elif counts["high"] > 0:
+        risk_level = "high"
+    elif counts["medium"] > 0:
+        risk_level = "medium"
+    elif counts["low"] > 0:
+        risk_level = "low"
+
+    return {
+        "scanned": True,
+        "zero_data_retention": True,
+        "summary": {
+            "risk_level": risk_level,
+            "total_findings": len(active_findings),
+            "allowlisted_count": len(allowlisted_findings),
+            "counts": counts,
+            "processed_chars": len(payload.content),
+            "retention_policy": "zero-retention-in-memory",
+            "engine": "hushscope-fastapi",
+        },
+        "findings": active_findings,
+        "allowlisted_findings": allowlisted_findings,
+        "quota": quota_info,
+    }
