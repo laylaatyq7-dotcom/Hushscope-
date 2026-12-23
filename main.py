@@ -20,10 +20,10 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "2.2.2"
 FREE_SCAN_LIMIT = 3
 PRO_MONTHLY_LIMIT = 500
 PRO_YEARLY_LIMIT = 5000
@@ -48,7 +48,7 @@ ALLOWED_ORIGINS = [
     o.strip()
     for o in os.getenv(
         "ALLOWED_ORIGINS",
-        "https://hushscope.com,https://www.hushscope.com,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
+        "https://hushscope.com,https://www.hushscope.com,https://hushscope-bm1f.onrender.com,http://localhost:3000,http://127.0.0.1:3000,http://localhost:8000,http://127.0.0.1:8000",
     ).split(",")
     if o.strip()
 ]
@@ -180,7 +180,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "Authorization", "X-Hushscope-Client-Id", "X-Admin-Token"],
 )
 
@@ -560,22 +560,32 @@ def _sign_license_key(email: str, product: str, tier: str) -> str:
     return "HS-" + "-".join(parts)
 
 
-@app.get("/", response_class=HTMLResponse)
-def serve_index() -> Any:
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
+def serve_index(request: Request) -> Any:
+    if request.method == "HEAD":
+        return Response(status_code=200)
     index_path = BASE_DIR / "index.html"
     if index_path.exists():
         return FileResponse(str(index_path), media_type="text/html; charset=utf-8")
     return HTMLResponse("<h1>Hushscope API</h1><p>Place index.html next to main.py to serve the frontend.</p>")
 
 
-@app.get("/health")
-def health() -> Dict[str, Any]:
+def _health_payload() -> Dict[str, Any]:
     return {
         "status": "ok",
         "version": APP_VERSION,
         "retention": "zero-retention-in-memory",
         "timestamp": _utc_now().isoformat(),
     }
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+@app.api_route("/health/", methods=["GET", "HEAD"])
+@app.api_route("/api/health", methods=["GET", "HEAD"])
+def health(request: Request) -> Any:
+    if request.method == "HEAD":
+        return Response(status_code=200)
+    return _health_payload()
 
 
 @app.get("/quota/status")
